@@ -1,0 +1,62 @@
+# syntax=docker/dockerfile:1.7
+# Unified multi-stage production image for XunZhouIM Python processes (API / worker / scheduler)
+
+ARG PYTHON_BASE=python:3.13.14-slim-bookworm
+FROM ${PYTHON_BASE} AS builder
+
+ARG UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+
+ENV UV_INDEX_URL=${UV_INDEX_URL} \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    PATH="/root/.local/bin:${PATH}"
+
+RUN sed -i 's|http://deb.debian.org/debian|https://mirrors.aliyun.com/debian|g; s|http://deb.debian.org/debian-security|https://mirrors.aliyun.com/debian-security|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir --root-user-action=ignore uv
+
+WORKDIR /app
+COPY pyproject.toml uv.lock .python-version ./
+COPY packages ./packages
+COPY services ./services
+COPY migrations ./migrations
+
+RUN uv sync --frozen --all-packages --no-dev --no-editable \
+    && uv pip install --python .venv/bin/python "alembic>=1.16,<2"
+
+ARG PYTHON_BASE=python:3.13.14-slim-bookworm
+FROM ${PYTHON_BASE} AS runtime
+
+ENV PATH="/app/.venv/bin:${PATH}" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    APP_HOME=/app \
+    NACOS_CACHE_DIR=/tmp/nacos/cache \
+    NACOS_LOG_DIR=/tmp/nacos/logs
+
+RUN sed -i 's|http://deb.debian.org/debian|https://mirrors.aliyun.com/debian|g; s|http://deb.debian.org/debian-security|https://mirrors.aliyun.com/debian-security|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 xunzhou \
+    && useradd --system --uid 10001 --gid xunzhou --home-dir /app --shell /usr/sbin/nologin xunzhou \
+    && mkdir -p /tmp/nacos/cache /tmp/nacos/logs \
+    && chown -R xunzhou:xunzhou /tmp/nacos
+
+WORKDIR /app
+COPY --from=builder --chown=xunzhou:xunzhou /app/.venv /app/.venv
+COPY --from=builder --chown=xunzhou:xunzhou /app/packages /app/packages
+COPY --from=builder --chown=xunzhou:xunzhou /app/services /app/services
+COPY --from=builder --chown=xunzhou:xunzhou /app/migrations /app/migrations
+COPY --from=builder --chown=xunzhou:xunzhou /app/pyproject.toml /app/uv.lock /app/.python-version /app/
+
+RUN sed -i 's|#!/src/.venv/bin/python|#!/app/.venv/bin/python|g' /app/.venv/bin/* || true
+
+USER xunzhou:xunzhou
+
+CMD ["xunzhou-gateway-api"]

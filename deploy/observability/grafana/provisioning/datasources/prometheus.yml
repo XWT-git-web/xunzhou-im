@@ -1,0 +1,10 @@
+apiVersion: 1  # 配置格式版本: 1
+
+datasources:  # 数据源
+  - name: Prometheus  # 名字: Prometheus
+    uid: prometheus  # 唯一标识: prometheus
+    type: prometheus  # 类型: prometheus
+    access: proxy  # 访问方式: proxy
+    url: http://prometheus:9090  # 地址: http://prometheus:9090
+    isDefault: true  # 设为默认数据源: true
+    editable: false  # 能否在界面上改: false

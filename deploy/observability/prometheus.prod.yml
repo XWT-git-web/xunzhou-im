@@ -1,0 +1,17 @@
+global:  # 全局设置
+  scrape_interval: 15s  # 多久抓一次指标: 15s
+  evaluation_interval: 15s  # 多久算一次告警规则: 15s
+
+rule_files:  # 告警规则文件
+  - /etc/prometheus/alerts.yml  # 规则文件 /etc/prometheus/alerts.yml
+
+scrape_configs:  # 抓取任务
+  - job_name: xunzhou  # 任务名: xunzhou
+    metrics_path: /metrics  # 指标的路径: /metrics
+    static_configs:  # 固定的抓取目标
+      - targets:  # 目标列表
+          - gateway:10010  # 抓 gateway 的 10010 端口
+          - user-api:8101  # 抓 user-api 的 8101 端口
+          - realtime-api:9101  # 抓 realtime-api 的 9101 端口
+          - offline-api:8103  # 抓 offline-api 的 8103 端口
+          - red-packet-api:8104  # 抓 red-packet-api 的 8104 端口

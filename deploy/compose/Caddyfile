@@ -1,0 +1,52 @@
+# Caddy 是唯一的公网入口：/api/ 转给网关，/ws/ 转给实时服务，其余路径是前端静态文件
+# 有真实域名时设置 PUBLIC_DOMAIN 和 TLS_EMAIL，自动申请证书；只有 IP 时走下面 :80 那一段，用 http 访问
+
+# 全局设置
+{
+        # 申请证书用的邮箱, 从环境变量 TLS_EMAIL 读
+        email {$TLS_EMAIL}
+}
+
+# 一段可复用的配置, 起名 xunzhou; 下面两个站点都用 import 引入它
+(xunzhou) {
+        # 响应用 gzip 压缩
+        encode gzip
+        # 给每个响应加上几个安全相关的头
+        header {
+                # 禁止浏览器猜测内容类型
+                X-Content-Type-Options nosniff
+                # 跨站跳转时只带来源域名
+                Referrer-Policy strict-origin-when-cross-origin
+                # 去掉 Server 响应头
+                -Server
+        }
+        # /api/ 开头的请求: 转给网关容器的 10010 端口
+        handle /api/* {
+                reverse_proxy gateway:10010
+        }
+        # /ws/ 开头的请求: 转给实时服务容器的 9101 端口, WebSocket 升级自动处理
+        handle /ws/* {
+                reverse_proxy realtime-api:9101
+        }
+        # 其余路径: 前端静态文件
+        handle {
+                # 文件都在容器的 /srv/frontend 下
+                root * /srv/frontend
+                # 找不到对应文件就返回 index.html, 交给前端自己的路由
+                try_files {path} /index.html
+                # 把文件发给浏览器
+                file_server
+        }
+}
+
+# 站点一: 域名从环境变量 PUBLIC_DOMAIN 读, Caddy 自动给它配 HTTPS
+{$PUBLIC_DOMAIN} {
+        # 告诉浏览器以后只用 https 访问这个域名
+        header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        import xunzhou
+}
+
+# 站点二: 80 端口上的其余访问(比如直接用 IP), 走普通 http
+:80 {
+        import xunzhou
+}

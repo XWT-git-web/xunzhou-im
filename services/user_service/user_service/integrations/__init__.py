@@ -1,0 +1,1 @@
+"""UserService-owned infrastructure adapters."""

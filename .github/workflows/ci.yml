@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Install workspace dependencies
+        run: uv sync --frozen --all-packages --python 3.13
+
+      - name: Compile Python sources and validate deploy configs
+        run: |
+          uv run --python 3.13 python -c '
+          import glob, json, os, py_compile, yaml
+          for dp, _, fns in os.walk("."):
+              if ".venv" in dp or ".git" in dp:
+                  continue
+              for fn in fns:
+                  p = os.path.join(dp, fn)
+                  if fn.endswith(".py"):
+                      py_compile.compile(p, doraise=True)
+                  elif fn.endswith(".json"):
+                      json.load(open(p, encoding="utf-8"))
+          for p in glob.glob("deploy/**/*.yml", recursive=True):
+              yaml.safe_load(open(p, encoding="utf-8"))
+          print("All Python, JSON, and YAML files validated.")
+          '
+
+      - name: Run unit tests
+        run: uv run --python 3.13 pytest -v

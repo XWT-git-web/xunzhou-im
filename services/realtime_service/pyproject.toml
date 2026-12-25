@@ -1,0 +1,31 @@
+[project]
+name = "xunzhou-realtime-service"
+version = "0.1.0"
+description = "XunZhouIM realtime WebSocket service"
+license = "MIT"
+authors = [{ name = "XWT-git-web" }]
+requires-python = "==3.13.*"
+dependencies = [
+    "aiokafka>=0.14,<0.15",
+    "fastapi>=0.116,<1",
+    "httpx>=0.28,<1",
+    "xunzhou-contracts",
+    "xunzhou-foundation",
+    "redis>=8,<9",
+    "uvicorn[standard]>=0.35,<1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project.scripts]
+xunzhou-realtime-api = "realtime_service.entrypoints:api_main"
+xunzhou-realtime-worker = "realtime_service.entrypoints:worker_main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["realtime_service"]
+
+[tool.uv.sources]
+xunzhou-contracts = { workspace = true }
+xunzhou-foundation = { workspace = true }

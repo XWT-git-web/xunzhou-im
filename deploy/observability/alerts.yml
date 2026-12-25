@@ -1,0 +1,26 @@
+groups:
+  - name: xunzhou-core
+    rules:
+      - alert: XunZhouIMServiceDown
+        expr: up{job="xunzhou"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: XunZhouIM service metrics endpoint is unavailable
+
+      - alert: XunZhouIMHighErrorRate
+        expr: 'sum(rate({__name__=~".+_requests_total",outcome="error"}[5m])) / clamp_min(sum(rate({__name__=~".+_requests_total"}[5m])), 0.001) > 0.001'
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: XunZhouIM request error ratio exceeds 0.1 percent
+
+      - alert: RedPacketReconciliationDifference
+        expr: red_packet_reconciliation_difference_fen != 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Red packet money reconciliation difference is non-zero

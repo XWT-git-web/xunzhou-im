@@ -1,0 +1,10 @@
+apiVersion: 1  # 配置格式版本: 1
+
+providers:  # 看板来源
+  - name: XunZhouIM  # 名字: XunZhouIM
+    folder: XunZhouIM  # 放进哪个文件夹: XunZhouIM
+    type: file  # 类型: file
+    disableDeletion: true  # 不许在界面上删: true
+    editable: false  # 能否在界面上改: false
+    options:  # 选项
+      path: /var/lib/grafana/dashboards  # 路径

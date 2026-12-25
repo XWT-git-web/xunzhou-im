@@ -1,0 +1,602 @@
+# XunZhouIM 生产编排: 在一台服务器上从零部署整套系统
+# 不要拿 docker-compose.test.yml 上生产, 那份只用来在本机起中间件
+# 应用密钥放在 COMPOSE_ENV_DIR(默认 /data/xunzhou/secrets), 文件权限 0600
+#
+# 构建镜像(平时用 scripts/build-prod-images.sh):
+#   export IMAGE_SHA=v1    # 有 git 时用 $(git rev-parse HEAD)
+#   docker build -f deploy/docker/Dockerfile.python -t xunzhou-python:${IMAGE_SHA} .
+#
+# 启动(平时用 scripts/start-prod-stack.sh 分层启动):
+#   docker compose -f deploy/compose/docker-compose.prod.yml --env-file deploy/compose/.env.prod up -d
+
+name: xunzhou-prod  # 项目名: 容器名都以它开头, 比如 xunzhou-prod-mysql-1
+
+x-python-common: &python-common  # 公共配置模板: 迁移任务和 12 个 Python 进程都套用它
+  # 用我们自己构建的镜像; 标签 IMAGE_SHA 必填, 没设置就报错
+  image: xunzhou-python:${IMAGE_SHA:?set IMAGE_SHA to git commit sha}
+  restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+  environment: &python-env  # 环境变量; 起名 python-env, 服务自己加变量时用它带上这几项
+    # 导入代码时先找这几个源码目录
+    PYTHONPATH: /app/services/gateway:/app/services/user_service:/app/services/realtime_service:/app/services/offline_data_service:/app/services/red_packet_service:/app/packages/contracts:/app/packages/foundation
+    NACOS_CACHE_DIR: /tmp/nacos/cache  # Nacos 缓存目录
+    NACOS_LOG_DIR: /tmp/nacos/logs  # Nacos 日志目录
+    TZ: Asia/Shanghai  # 时区: 东八区, 和 MySQL、开发机保持一致
+  networks:  # 网络
+    - xunzhou  # 加入网络 xunzhou
+  logging:  # 日志设置
+    driver: json-file
+    options:  # 选项
+      max-size: "50m"  # 单个日志文件最大多大: "50m"
+      max-file: "5"  # 最多保留几个日志文件: "5"
+  ulimits:  # 资源上限
+    nofile:  # 最多能打开的文件数
+      soft: 65535  # 软上限: 65535
+      hard: 65535  # 硬上限: 65535
+  read_only: true  # 容器里的文件系统只读, 进程改不了镜像里的文件
+  tmpfs:  # 挂到内存里的临时目录
+    - /tmp:size=256m,mode=1777  # /tmp 放在内存里, 最大 256MB, 谁都能写
+    - /app/.runtime:size=128m,mode=1777,uid=10001,gid=10001  # /app/.runtime 也放在内存里
+  security_opt:  # 安全选项
+    - no-new-privileges:true  # 进程不能再给自己提升权限
+  entrypoint: ["/app/.venv/bin/python"]  # 入口程序: 虚拟环境里的 Python, 由它运行 command
+
+services:  # 下面是全部服务
+
+  mysql:  # 服务 mysql: MySQL 数据库
+    image: mysql:8.0
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    command:  # 启动命令
+      - --server-id=1  # 服务器编号, 开 binlog 必须有
+      - --log-bin=mysql-bin  # 开启 binlog(变更日志), canal 要订阅它
+      - --binlog-format=ROW  # binlog 按行记录每一行的变化
+      - --binlog-row-image=FULL  # 每行变化都记完整内容
+      - --character-set-server=utf8mb4  # 字符集, 中文和 emoji 都能存
+      - --collation-server=utf8mb4_0900_ai_ci  # 排序规则与建表保持一致
+      - --default-time-zone=+08:00  # 数据库时区: 东八区
+    environment:  # 环境变量
+      MYSQL_DATABASE: XunZhouIM  # 启动时建的数据库
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}  # root 密码(必填); 只在第一次初始化数据目录时生效
+    volumes:  # 数据卷
+      - /data/xunzhou/mysql:/var/lib/mysql  # 把 /data/xunzhou/mysql 挂到容器的 /var/lib/mysql
+    networks: [xunzhou]  # 加入网络 xunzhou
+    healthcheck:  # 健康检查
+      # 检查命令: 用 mysqladmin ping 一下; $$ 是写给 compose 的, 执行时是一个 $
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 5s  # 单次检查最多等多久: 5s
+      retries: 30  # 连续失败几次算不健康: 30
+      start_period: 40s  # 启动后这段时间内失败不算: 40s
+    deploy:  # 部署设置
+      resources:  # 资源限制
+        limits: { cpus: "1.0", memory: 1536M }  # 上限
+
+  redis:  # 服务 redis: Redis 缓存
+    image: redis:7.4
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    command:  # 启动命令
+      - redis-server  # 启动 Redis 服务端
+      - --appendonly  # 开启 AOF: 写操作都记到磁盘, 重启不丢
+      - "yes"  # 上一项的值
+      - --requirepass  # 设置访问密码
+      - ${REDIS_PASSWORD:?set REDIS_PASSWORD in compose env}  # 密码的值(必填, 没设就报错)
+    environment:  # 环境变量
+      REDIS_PASSWORD: ${REDIS_PASSWORD}  # Redis 密码
+    volumes:  # 数据卷
+      - /data/xunzhou/redis:/data  # 把 /data/xunzhou/redis 挂到容器的 /data
+    networks: [xunzhou]  # 加入网络 xunzhou
+    healthcheck:  # 健康检查
+      # 检查命令: 带着密码发 PING, 回 PONG 才算健康
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
+      interval: 5s  # 多久检查一次: 5s
+      timeout: 5s  # 单次检查最多等多久: 5s
+      retries: 20  # 连续失败几次算不健康: 20
+    deploy:  # 部署设置
+      resources:  # 资源限制
+        limits: { cpus: "0.5", memory: 512M }  # 上限
+
+  minio:  # 服务 minio: MinIO 对象存储
+    image: minio/minio:latest
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    command: server /data --console-address :9001  # 启动命令: 数据放 /data, 管理控制台用 9001 端口
+    environment:  # 环境变量
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}  # MinIO 管理员账号(必填, 没设就报错)
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}  # MinIO 管理员密码(必填, 没设就报错)
+    volumes:  # 数据卷
+      - /data/xunzhou/minio:/data  # 把 /data/xunzhou/minio 挂到容器的 /data
+    networks: [xunzhou]  # 加入网络 xunzhou
+    healthcheck:  # 健康检查
+      test: ["CMD", "mc", "ready", "local"]  # 检查命令: 用自带的 mc 问 MinIO 准备好没有
+      interval: 5s  # 多久检查一次: 5s
+      timeout: 5s  # 单次检查最多等多久: 5s
+      retries: 20  # 连续失败几次算不健康: 20
+      start_period: 10s  # 启动后这段时间内失败不算: 10s
+    deploy:  # 部署设置
+      resources:  # 资源限制
+        limits: { cpus: "0.5", memory: 512M }  # 上限
+
+
+  zookeeper:  # 服务 zookeeper: ZooKeeper(Kafka 依赖它)
+    image: confluentinc/cp-zookeeper:7.4.0
+    platform: linux/amd64  # 按 x86(amd64) 平台运行, 服务器要选 x86 机型
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    environment:  # 环境变量
+      ZOOKEEPER_CLIENT_PORT: 2181  # Kafka 连 ZooKeeper 用的端口
+      ZOOKEEPER_TICK_TIME: 2000  # 基本时间单位(毫秒), 心跳和超时都按它算
+    volumes:  # 数据卷
+      - /data/xunzhou/zookeeper:/var/lib/zookeeper/data  # 把服务器上的 /data/xunzhou/zookeeper 挂进容器
+    networks: [xunzhou]  # 加入网络 xunzhou
+    healthcheck:  # 健康检查
+      test: ["CMD-SHELL", "cub zk-ready localhost:2181 20"]  # 检查命令: 用镜像自带的 cub 等 ZooKeeper 就绪
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 10s  # 单次检查最多等多久: 10s
+      retries: 20  # 连续失败几次算不健康: 20
+      start_period: 20s  # 启动后这段时间内失败不算: 20s
+    deploy:  # 部署设置
+      resources:  # 资源限制
+        limits: { cpus: "0.5", memory: 512M }  # 上限
+
+  kafka:  # 服务 kafka: Kafka 消息队列
+    image: confluentinc/cp-kafka:7.4.0
+    platform: linux/amd64  # 按 x86(amd64) 平台运行, 服务器要选 x86 机型
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    depends_on:  # 要等下面这些服务
+      zookeeper:  # 等 zookeeper: ZooKeeper(Kafka 依赖它)
+        condition: service_healthy  # 条件: 它的健康检查通过
+    environment:  # 环境变量
+      KAFKA_BROKER_ID: 1  # Kafka broker ID
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181  # 用服务名 zookeeper 找到 ZooKeeper
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092  # Kafka监听地址
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT  # 这个监听地址不加密, 只在容器网络里用
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092  # 告诉客户端: 用 kafka:29092 来连我
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL  # broker 之间也走这个监听地址
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1  # 存位点的内部 Topic 只要 1 个副本(只有一台 broker)
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1  # 事务日志也只要 1 个副本
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1  # 有 1 个副本在线就能写事务日志
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"  # 不自动建 Topic, 统一由 kafka-init 建
+    volumes:  # 数据卷
+      - /data/xunzhou/kafka:/var/lib/kafka/data  # 把服务器上的 /data/xunzhou/kafka 挂进容器
+    networks: [xunzhou]  # 加入网络 xunzhou
+    healthcheck:  # 健康检查
+      # 检查命令: 等 broker 能正常应答, 最多等 30 秒
+      test: ["CMD-SHELL", "cub kafka-ready -b localhost:29092 1 30"]
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 10s  # 单次检查最多等多久: 10s
+      retries: 20  # 连续失败几次算不健康: 20
+      start_period: 40s  # 启动后这段时间内失败不算: 40s
+    deploy:  # 部署设置
+      resources:  # 资源限制
+        limits: { cpus: "1.0", memory: 1536M }  # 上限
+
+  kafka-init:  # 服务 kafka-init: 一次性任务: 建好全部 Topic
+    image: confluentinc/cp-kafka:7.4.0
+    platform: linux/amd64  # 按 x86(amd64) 平台运行, 服务器要选 x86 机型
+    depends_on:  # 要等下面这些服务
+      kafka:  # 等 kafka: Kafka 消息队列
+        condition: service_healthy  # 条件: 它的健康检查通过
+    restart: "no"  # 跑完就结束, 不自动重启
+    networks: [xunzhou]  # 加入网络 xunzhou
+    command:  # 启动命令
+      - bash  # 用 bash 执行下面这段脚本
+      - -ec  # -e: 任何一步出错就退出; -c: 脚本内容跟在后面
+      # 下面这段是要执行的 bash 脚本
+      - |
+        # 9 个业务 Topic、4 个死信 Topic、1 个 CDC Topic, 共 14 个, 逐个创建
+        for topic in \
+          store-topic push-topic system-notification-topic \
+          friend-request-creation-topic friend-request-expiration-topic \
+          redpacket-creation-topic topic-redpacket-receive topic-redpacket-completed \
+          redpacket-expiration-topic \
+          redpacket-creation-topic.dlq topic-redpacket-receive.dlq \
+          topic-redpacket-completed.dlq redpacket-expiration-topic.dlq \
+          xunzhou-cdc; do
+          # 每个 Topic 3 个分区、1 个副本; 已经存在就跳过, 所以重跑也安全
+          # $$ 是写给 compose 的, 真正执行时就是一个 $
+          kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+            --topic "$$topic" --partitions 3 --replication-factor 1
+        # 循环结束
+        done
+
+  nacos:  # 服务 nacos: Nacos 注册中心
+    image: nacos/nacos-server:v2.1.0-slim
+    platform: linux/amd64  # 按 x86(amd64) 平台运行, 服务器要选 x86 机型
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    environment:  # 环境变量
+      MODE: standalone  # 单机模式
+      # 默认不开鉴权: 8848 不对公网开放, 只有容器网络里的服务连得到
+      # 要开启: 改成 true, 在 Nacos 里建好账号, 再给各服务填 NACOS_USERNAME 和 NACOS_PASSWORD
+      NACOS_AUTH_ENABLE: ${NACOS_AUTH_ENABLE:-false}  # 是否开鉴权, 默认 false
+      NACOS_AUTH_IDENTITY_KEY: ${NACOS_AUTH_IDENTITY_KEY:-}  # Nacos鉴权身份键(没设就用默认值)
+      NACOS_AUTH_IDENTITY_VALUE: ${NACOS_AUTH_IDENTITY_VALUE:-}  # Nacos鉴权身份值(没设就用默认值)
+      NACOS_AUTH_TOKEN: ${NACOS_AUTH_TOKEN:-}  # Nacos鉴权令牌(没设就用默认值)
+      PREFER_HOST_MODE: hostname  # 注册时用主机名还是 IP
+      JVM_XMS: 256m  # Java 堆内存初始 256MB
+      JVM_XMX: 512m  # Java 堆内存最多 512MB
+    volumes:  # 数据卷
+      - /data/xunzhou/nacos:/home/nacos/data  # 把 /data/xunzhou/nacos 挂到容器的 /home/nacos/data
+    networks: [xunzhou]  # 加入网络 xunzhou
+    healthcheck:  # 健康检查
+      # 检查命令: 能连上自己的 8848 端口就算健康
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8848'"]
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 10s  # 单次检查最多等多久: 10s
+      retries: 30  # 连续失败几次算不健康: 30
+      start_period: 40s  # 启动后这段时间内失败不算: 40s
+    deploy:  # 部署设置
+      resources:  # 资源限制
+        limits: { cpus: "0.75", memory: 1024M }  # 上限
+
+  canal:  # 服务 canal: canal: 订阅 MySQL binlog
+    image: canal/canal-server:v1.1.7
+    platform: linux/amd64  # 按 x86(amd64) 平台运行, 服务器要选 x86 机型
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    depends_on:  # 要等下面这些服务
+      kafka:  # 等 kafka: Kafka 消息队列
+        condition: service_healthy  # 条件: 它的健康检查通过
+      kafka-init:  # 等 kafka-init: 一次性任务: 建好全部 Topic
+        condition: service_completed_successfully  # 条件: 它成功跑完并退出
+      mysql:  # 等 mysql: MySQL 数据库
+        condition: service_healthy  # 条件: 它的健康检查通过
+    environment:  # 环境变量
+      canal.auto.scan: "false"  # 不自动扫描实例目录, 只用下面这一个实例
+      canal.destinations: example  # 实例名
+      canal.instance.master.address: mysql:3306  # 要订阅的 MySQL
+      canal.instance.dbUsername: root  # 连 MySQL 的账号
+      canal.instance.dbPassword: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}  # 连 MySQL 的密码(必填, 没设就报错)
+      canal.instance.filter.regex: XunZhouIM\.message  # 只订阅 XunZhouIM 库的 message 表
+      canal.instance.connectionCharset: UTF-8  # 连接字符集
+      canal.serverMode: kafka  # 解析出来的变更发进 Kafka
+      kafka.bootstrap.servers: kafka:29092  # Kafka 地址
+      kafka.acks: all  # Kafka确认级别
+      canal.mq.topic: xunzhou-cdc  # 发进哪个 Topic
+      canal.mq.flatMessage: "true"  # 扁平 JSON 格式，供 CDC worker 解析
+    networks: [xunzhou]  # 加入网络 xunzhou
+    healthcheck:  # 健康检查
+      # 检查命令: canal 的主进程还在就算健康
+      test: ["CMD-SHELL", "ps -ef | grep -v grep | grep canal.deployer"]
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 10s  # 单次检查最多等多久: 10s
+      retries: 30  # 连续失败几次算不健康: 30
+      start_period: 40s  # 启动后这段时间内失败不算: 40s
+    deploy:  # 部署设置
+      resources:  # 资源限制
+        limits: { cpus: "0.5", memory: 768M }  # 上限
+
+  migrate-mysql: # 服务 migrate-mysql: 一次性任务: 执行数据库迁移
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      mysql: # 等 mysql: MySQL 数据库
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/user.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/user.env
+    read_only: false  # 迁移任务不设只读
+    restart: "no"  # 跑完就结束, 不自动重启
+    command: # 启动命令
+      - -m  # python -m alembic: 以模块方式运行 alembic
+      - alembic  # 模块名
+      - -c  # 后面跟配置文件
+      - migrations/mysql/alembic.ini  # Alembic 迁移配置
+      - upgrade  # 升级
+      - head  # 到最新版本
+
+  user-api: # 服务 user-api: user 服务的 API 进程
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      migrate-mysql: # 等 migrate-mysql: 一次性任务: 执行数据库迁移
+        condition: service_completed_successfully  # 条件: 它成功跑完并退出
+      redis: # 等 redis: Redis 缓存
+        condition: service_healthy  # 条件: 它的健康检查通过
+      kafka-init: # 等 kafka-init: 一次性任务: 建好全部 Topic
+        condition: service_completed_successfully  # 条件: 它成功跑完并退出
+      nacos: # 等 nacos: Nacos 注册中心
+        condition: service_healthy  # 条件: 它的健康检查通过
+      minio: # 等 minio: MinIO 对象存储
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/user.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/user.env
+    environment: # 环境变量
+      <<: *python-env  # 套用上面的公共配置
+      SERVICE_ADVERTISE_HOST: user-api  # 注册到 Nacos 的地址: 别的容器用服务名 user-api 找到它
+    command: [ "/app/.venv/bin/xunzhou-user-api" ]  # 启动命令: 进程入口 xunzhou-user-api
+    healthcheck: # 健康检查
+      # 检查命令: 访问自己的 /health/live, 返回 2xx 才算健康
+      test: [ "CMD-SHELL", "curl -fsS http://127.0.0.1:8101/health/live >/dev/null" ]
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 3s  # 单次检查最多等多久: 3s
+      retries: 12  # 连续失败几次算不健康: 12
+      start_period: 30s  # 启动后这段时间内失败不算: 30s
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.5", memory: 512M }  # 上限
+
+  user-worker: # 服务 user-worker: user 服务的 worker 进程
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      user-api: # 等 user-api: user 服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/user.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/user.env
+    command: [ "/app/.venv/bin/xunzhou-user-worker" ]  # 启动命令: 进程入口 xunzhou-user-worker
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 384M }  # 上限
+
+  user-scheduler: # 服务 user-scheduler: user 服务的调度进程
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      user-api: # 等 user-api: user 服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/user.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/user.env
+    command: [ "/app/.venv/bin/xunzhou-user-scheduler" ]  # 启动命令: 进程入口 xunzhou-user-scheduler
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 256M }  # 上限
+
+  offline-api: # 服务 offline-api: 离线服务的 API 进程
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      migrate-mysql: # 等 migrate-mysql: 一次性任务: 执行数据库迁移
+        condition: service_completed_successfully  # 条件: 它成功跑完并退出
+      redis: # 等 redis: Redis 缓存
+        condition: service_healthy  # 条件: 它的健康检查通过
+      kafka-init: # 等 kafka-init: 一次性任务: 建好全部 Topic
+        condition: service_completed_successfully  # 条件: 它成功跑完并退出
+      nacos: # 等 nacos: Nacos 注册中心
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/offline.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/offline.env
+    environment: # 环境变量
+      <<: *python-env  # 套用上面的公共配置
+      SERVICE_ADVERTISE_HOST: offline-api  # 注册到 Nacos 的地址: 别的容器用服务名 offline-api 找到它
+    command: [ "/app/.venv/bin/xunzhou-offline-api" ]  # 启动命令: 进程入口 xunzhou-offline-api
+    healthcheck: # 健康检查
+      # 检查命令: 访问自己的 /health/live, 返回 2xx 才算健康
+      test: [ "CMD-SHELL", "curl -fsS http://127.0.0.1:8103/health/live >/dev/null" ]
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 3s  # 单次检查最多等多久: 3s
+      retries: 12  # 连续失败几次算不健康: 12
+      start_period: 30s  # 启动后这段时间内失败不算: 30s
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.5", memory: 512M }  # 上限
+
+  offline-worker: # 服务 offline-worker: 离线服务的落库 worker
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      offline-api: # 等 offline-api: 离线服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/offline.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/offline.env
+    command: [ "/app/.venv/bin/xunzhou-offline-worker" ]  # 启动命令: 进程入口 xunzhou-offline-worker
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 384M }  # 上限
+
+  offline-cdc-worker: # 服务 offline-cdc-worker: 离线服务的 CDC worker
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      canal: # 等 canal: canal: 订阅 MySQL binlog
+        condition: service_healthy  # 条件: 它的健康检查通过
+      offline-api: # 等 offline-api: 离线服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/offline.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/offline.env
+    command: [ "/app/.venv/bin/xunzhou-offline-cdc-worker" ]  # 启动命令: 进程入口 xunzhou-offline-cdc-worker
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 384M }  # 上限
+  red-packet-api: # 服务 red-packet-api: 红包服务的 API 进程
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      migrate-mysql: # 等 migrate-mysql: 一次性任务: 执行数据库迁移
+        condition: service_completed_successfully  # 条件: 它成功跑完并退出
+      redis: # 等 redis: Redis 缓存
+        condition: service_healthy  # 条件: 它的健康检查通过
+      kafka-init: # 等 kafka-init: 一次性任务: 建好全部 Topic
+        condition: service_completed_successfully  # 条件: 它成功跑完并退出
+      nacos: # 等 nacos: Nacos 注册中心
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/red-packet.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/red-packet.env
+    environment: # 环境变量
+      <<: *python-env  # 套用上面的公共配置
+      SERVICE_ADVERTISE_HOST: red-packet-api  # 注册到 Nacos 的地址: 别的容器用服务名 red-packet-api 找到它
+    command: [ "/app/.venv/bin/xunzhou-red-packet-api" ]  # 启动命令: 进程入口 xunzhou-red-packet-api
+    healthcheck: # 健康检查
+      # 检查命令: 访问自己的 /health/live, 返回 2xx 才算健康
+      test: [ "CMD-SHELL", "curl -fsS http://127.0.0.1:8104/health/live >/dev/null" ]
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 3s  # 单次检查最多等多久: 3s
+      retries: 12  # 连续失败几次算不健康: 12
+      start_period: 30s  # 启动后这段时间内失败不算: 30s
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.5", memory: 512M }  # 上限
+
+  red-packet-worker: # 服务 red-packet-worker: 红包服务的 worker 进程
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      red-packet-api: # 等 red-packet-api: 红包服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/red-packet.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/red-packet.env
+    command: [ "/app/.venv/bin/xunzhou-red-packet-worker" ]  # 启动命令: 进程入口 xunzhou-red-packet-worker
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 384M }  # 上限
+
+  red-packet-scheduler: # 服务 red-packet-scheduler: 红包服务的调度进程
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      red-packet-api: # 等 red-packet-api: 红包服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/red-packet.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/red-packet.env
+    command: [ "/app/.venv/bin/xunzhou-red-packet-scheduler" ]  # 启动命令: 进程入口 xunzhou-red-packet-scheduler
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 256M }  # 上限
+
+  realtime-api: # 服务 realtime-api: 实时服务的 API 进程
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      user-api: # 等 user-api: user 服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+      redis: # 等 redis: Redis 缓存
+        condition: service_healthy  # 条件: 它的健康检查通过
+      kafka-init: # 等 kafka-init: 一次性任务: 建好全部 Topic
+        condition: service_completed_successfully  # 条件: 它成功跑完并退出
+      nacos: # 等 nacos: Nacos 注册中心
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/realtime.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/realtime.env
+    environment: # 环境变量
+      <<: *python-env  # 套用上面的公共配置
+      SERVICE_ADVERTISE_HOST: realtime-api  # 注册到 Nacos 的地址: 别的容器用服务名 realtime-api 找到它
+      WEBSOCKET_PUBLIC_URL: ws://${PUBLIC_HOST:?set PUBLIC_HOST}/ws/im  # 写入 Nacos 元数据，登录时下发 wsUri
+    command: [ "/app/.venv/bin/xunzhou-realtime-api" ]  # 启动命令: 进程入口 xunzhou-realtime-api
+    healthcheck: # 健康检查
+      # 检查命令: 访问自己的 /health/live, 返回 2xx 才算健康
+      test: [ "CMD-SHELL", "curl -fsS http://127.0.0.1:9101/health/live >/dev/null" ]
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 3s  # 单次检查最多等多久: 3s
+      retries: 12  # 连续失败几次算不健康: 12
+      start_period: 30s  # 启动后这段时间内失败不算: 30s
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.75", memory: 768M }  # 上限
+
+  realtime-worker: # 服务 realtime-worker: 实时服务的推送 worker
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      realtime-api: # 等 realtime-api: 实时服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/realtime.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/realtime.env
+    environment: # 环境变量
+      <<: *python-env  # 套用上面的公共配置
+      SNOWFLAKE_WORKER_ID: "5"  # 机器号: worker 不生成 ID, 配置类要求必填, 给一个不和 API 重复的号
+    command: [ "/app/.venv/bin/xunzhou-realtime-worker" ]  # 启动命令: 进程入口 xunzhou-realtime-worker
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 384M }  # 上限
+
+  gateway: # 服务 gateway: 网关
+    <<: *python-common  # 套用上面的公共配置
+    depends_on: # 要等下面这些服务
+      user-api: # 等 user-api: user 服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+      offline-api: # 等 offline-api: 离线服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+      red-packet-api: # 等 red-packet-api: 红包服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+      realtime-api: # 等 realtime-api: 实时服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+      nacos: # 等 nacos: Nacos 注册中心
+        condition: service_healthy  # 条件: 它的健康检查通过
+    env_file: # 从这些文件读环境变量
+      - ${COMPOSE_ENV_DIR}/common.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/common.env
+      - ${COMPOSE_ENV_DIR}/gateway.env  # 读取环境文件 ${COMPOSE_ENV_DIR}/gateway.env
+    environment: # 环境变量
+      <<: *python-env  # 套用上面的公共配置
+      SERVICE_ADVERTISE_HOST: gateway  # 注册到 Nacos 的地址: 别的容器用服务名 gateway 找到它
+      # 跨域允许来源(必填, 没设就报错)
+      CORS_ALLOWED_ORIGINS: http://${PUBLIC_HOST:?set PUBLIC_HOST},https://${PUBLIC_HOST:?set PUBLIC_HOST}
+    command: [ "/app/.venv/bin/xunzhou-gateway-api" ]  # 启动命令: 进程入口 xunzhou-gateway-api
+    healthcheck: # 健康检查
+      # 检查命令: 访问自己的 /health/live, 返回 2xx 才算健康
+      test: [ "CMD-SHELL", "curl -fsS http://127.0.0.1:10010/health/live >/dev/null" ]
+      interval: 10s  # 多久检查一次: 10s
+      timeout: 3s  # 单次检查最多等多久: 3s
+      retries: 12  # 连续失败几次算不健康: 12
+      start_period: 30s  # 启动后这段时间内失败不算: 30s
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.5", memory: 512M }  # 上限
+
+  edge-tls: # 服务 edge-tls: Caddy, 唯一对公网开放的入口
+    image: caddy:2.9.1-alpine
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    depends_on: # 要等下面这些服务
+      gateway: # 等 gateway: 网关
+        condition: service_healthy  # 条件: 它的健康检查通过
+      realtime-api: # 等 realtime-api: 实时服务的 API 进程
+        condition: service_healthy  # 条件: 它的健康检查通过
+    ports:
+      - "80:80"  # 宿主机 80 映射到容器的 80
+      - "443:443"  # 宿主机 443 映射到容器的 443(有域名、开 HTTPS 以后才用得上)
+    environment: # 环境变量
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?set PUBLIC_DOMAIN}  # 对外域名(必填); 只有 IP 时保持 localhost
+      TLS_EMAIL: ${TLS_EMAIL:?set TLS_EMAIL}  # 申请证书用的邮箱(必填, 没设就报错)
+    volumes: # 数据卷
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro  # Caddy 的配置文件, 只读挂进去
+      - ../../frontend:/srv/frontend:ro  # 仓库根目录 frontend/ 里的前端静态文件, 只读挂进去
+      - /data/xunzhou/caddy/data:/data  # Caddy 的证书等数据
+      - /data/xunzhou/caddy/config:/config  # Caddy 运行时生成的配置
+    networks: [ xunzhou ]  # 加入网络 xunzhou
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 128M }  # 上限
+
+  prometheus: # 服务 prometheus: Prometheus 指标采集
+    image: prom/prometheus:v3.12.0
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    command: # 启动命令
+      - --config.file=/etc/prometheus/prometheus.yml  # 配置文件放在哪
+      - --storage.tsdb.path=/prometheus  # 抓来的指标存在哪
+    volumes: # 数据卷
+      # 生产用的抓取配置, 只读挂成容器里的 prometheus.yml
+      - ../observability/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
+      # 告警规则, 只读挂进去
+      - ../observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - /data/xunzhou/prometheus:/prometheus  # 把 /data/xunzhou/prometheus 挂到容器的 /prometheus
+    networks: [ xunzhou ]  # 加入网络 xunzhou
+    # 只绑定服务器本机 127.0.0.1, 公网访问不到; 要看就用 SSH 隧道
+    ports:
+      - "127.0.0.1:9090:9090"  # 宿主机 127.0.0.1:9090 映射到容器的 9090
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 512M }  # 上限
+
+  grafana: # 服务 grafana: Grafana 看板
+    image: grafana/grafana:13.1.0
+    restart: unless-stopped  # 除非手动停止, 否则退出就自动重启
+    depends_on: # 要等下面这些服务
+      - prometheus  # 等 prometheus
+    environment: # 环境变量
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}  # Grafana 管理员账号(没设就用默认值)
+      # Grafana 管理员密码(必填, 没设就报错)
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"  # 不允许不登录就看
+      GF_USERS_ALLOW_SIGN_UP: "false"  # 不允许自己注册账号
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"  # 不预装插件, 避免访问 grafana.com 超时
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"  # 不检查版本更新
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"  # 不检查插件更新
+    volumes: # 数据卷
+      # 数据源和看板的自动配置, 只读挂进去
+      - ../observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      # 看板的 JSON 文件, 只读挂进去
+      - ../observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - /data/xunzhou/grafana:/var/lib/grafana  # Grafana 自己的数据: 账号、设置
+    networks: [ xunzhou ]  # 加入网络 xunzhou
+    ports:
+      - "127.0.0.1:3000:3000"  # 宿主机 127.0.0.1:3000 映射到容器的 3000
+    deploy: # 部署设置
+      resources: # 资源限制
+        limits: { cpus: "0.25", memory: 256M }  # 上限
+
+networks: # 网络
+  xunzhou:
+    driver: bridge

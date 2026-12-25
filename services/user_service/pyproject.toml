@@ -1,0 +1,38 @@
+[project]
+name = "xunzhou-user-service"
+version = "0.1.0"
+description = "XunZhouIM user, contact and session service"
+license = "MIT"
+authors = [{ name = "XWT-git-web" }]
+requires-python = "==3.13.*"
+dependencies = [
+    "aiokafka>=0.14,<0.15",
+    "aiosmtplib>=5.1.1,<6",
+    "argon2-cffi>=25,<26",
+    "asyncmy>=0.2.10,<1",
+    "cryptography>=43",
+    "fastapi>=0.116,<1",
+    "xunzhou-contracts",
+    "xunzhou-foundation",
+    "minio>=7.2,<8",
+    "redis>=8,<9",
+    "sqlalchemy[asyncio]>=2.0,<2.1",
+    "uvicorn[standard]>=0.35,<1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project.scripts]
+xunzhou-user-api = "user_service.entrypoints:api_main"
+xunzhou-user-worker = "user_service.entrypoints:worker_main"
+xunzhou-user-scheduler = "user_service.entrypoints:scheduler_main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["user_service"]
+
+[tool.uv.sources]
+xunzhou-foundation = { workspace = true }
+xunzhou-contracts = { workspace = true }
+

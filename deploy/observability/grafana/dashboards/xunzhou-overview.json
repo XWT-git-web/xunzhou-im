@@ -1,0 +1,35 @@
+{
+  "annotations": {"list": []},
+  "editable": false,
+  "panels": [
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "id": 1,
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [{"expr": "up{job=\"xunzhou\"}", "refId": "A"}],
+      "title": "Service availability",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "id": 2,
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}},
+      "targets": [
+        {"expr": "red_packet_reconciliation_difference_fen", "refId": "A"}
+      ],
+      "title": "Red packet reconciliation difference (fen)",
+      "type": "stat"
+    }
+  ],
+  "schemaVersion": 41,
+  "tags": ["XunZhouIM", "Overview"],
+  "templating": {"list": []},
+  "time": {"from": "now-1h", "to": "now"},
+  "title": "XunZhouIM Overview",
+  "uid": "xunzhou-overview",
+  "version": 1
+}

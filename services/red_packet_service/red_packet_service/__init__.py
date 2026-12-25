@@ -1,0 +1,1 @@
+"""XunZhouIM red packet service."""
